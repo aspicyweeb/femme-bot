@@ -3,6 +3,8 @@ import io
 import logging
 import math
 import random
+import re
+import urllib.request
 from pathlib import Path
 
 import discord
@@ -27,6 +29,7 @@ INK = (74, 48, 64)
 PAPER = (255, 248, 252)
 HUB = (255, 252, 254)
 POINTER = (255, 140, 176)
+EMOJI_RE = re.compile(r"<a?:([a-zA-Z0-9_]+):(\d+)>")
 
 FONT_PATHS = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -80,59 +83,167 @@ def _text_size(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont) 
     return box[2] - box[0], box[3] - box[1]
 
 
-def _fit_label(draw: ImageDraw.ImageDraw, text: str, max_width: int) -> tuple[str, ImageFont.ImageFont]:
+def _fit_label(text: str, room: int, max_height: int) -> tuple[str, ImageFont.ImageFont]:
     label = text
-    for size in (28, 24, 20, 17, 14, 12):
+    sizes = [size for size in (26, 22, 18, 15, 13, 11) if size <= max(max_height, 11)]
+    if not sizes:
+        sizes = [11]
+    probe = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    for size in sizes:
         font = _font(size)
-        width, _ = _text_size(draw, label, font)
-        if width <= max_width:
+        width, height = _text_size(probe, label, font)
+        if width <= room and height <= max_height:
             return label, font
-    font = _font(12)
+    font = _font(sizes[-1])
     while len(label) > 1:
-        width, _ = _text_size(draw, label + "…", font)
-        if width <= max_width:
+        width, _ = _text_size(probe, label + "…", font)
+        if width <= room:
             return label + "…", font
         label = label[:-1]
     return "…", font
 
 
-def render_frame(title: str, names: list[str], rotation: float) -> Image.Image:
-    width, height = 720, 820
-    image = Image.new("RGB", (width, height), PAPER)
-    draw = ImageDraw.Draw(image)
-    title_font = _font(36)
-    title = title.strip() or "Wheel"
-    if len(title) > 42:
-        title = title[:41] + "…"
-    tw, _ = _text_size(draw, title, title_font)
-    draw.text(((width - tw) / 2, 28), title, font=title_font, fill=INK)
+def _title_bits(title: str) -> list:
+    raw = title.strip() or "Wheel"
+    for mark in ("**", "__", "~~", "`"):
+        raw = raw.replace(mark, "")
+    bits = []
+    last = 0
+    for match in EMOJI_RE.finditer(raw):
+        if match.start() > last:
+            bits.append(("text", raw[last:match.start()]))
+        bits.append(("emoji", match.group(2)))
+        last = match.end()
+    if last < len(raw):
+        bits.append(("text", raw[last:]))
+    cleaned = []
+    for kind, value in bits:
+        if kind == "text":
+            value = re.sub(r"\s+", " ", value)
+            if not value.strip():
+                continue
+        cleaned.append((kind, value))
+    return cleaned or [("text", "Wheel")]
 
-    cx, cy, radius = width // 2, 450, 280
+
+def _fetch_emoji(emoji_id: str) -> Image.Image | None:
+    url = f"https://cdn.discordapp.com/emojis/{emoji_id}.png?size=96"
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": "femme-bot"})
+        with urllib.request.urlopen(request, timeout=6) as resp:
+            raw = resp.read()
+        image = Image.open(io.BytesIO(raw)).convert("RGBA")
+        image.thumbnail((96, 96))
+        return image
+    except Exception:
+        log.warning("couldn't load emoji %s", emoji_id)
+        return None
+
+
+def _emoji_map(title: str) -> dict:
+    found = {}
+    for match in EMOJI_RE.finditer(title or ""):
+        emoji_id = match.group(2)
+        if emoji_id not in found:
+            found[emoji_id] = _fetch_emoji(emoji_id)
+    return found
+
+
+def _draw_title(image: Image.Image, title: str, emojis: dict) -> int:
+    bits = _title_bits(title)
+    margin = 28
+    max_width = image.width - margin * 2
+    chosen = None
+    for size in (42, 36, 30, 26, 22, 18):
+        font = _font(size)
+        pieces = []
+        total = 0
+        height = size
+        for kind, value in bits:
+            if kind == "text":
+                width, text_height = _text_size(ImageDraw.Draw(image), value, font)
+                pieces.append(("text", value, font, width, text_height))
+                total += width
+                height = max(height, text_height)
+            else:
+                icon = emojis.get(value)
+                if icon is None:
+                    continue
+                side = int(size * 1.15)
+                pieces.append(("emoji", icon, side))
+                total += side
+                height = max(height, side)
+        gaps = 8 * max(0, len(pieces) - 1)
+        if total + gaps <= max_width or size == 18:
+            chosen = (pieces, total + gaps, height)
+            if total + gaps <= max_width:
+                break
+    pieces, total, height = chosen
+    x = (image.width - total) / 2
+    y = 22
+    draw = ImageDraw.Draw(image)
+    for index, piece in enumerate(pieces):
+        if index:
+            x += 8
+        if piece[0] == "text":
+            _, text, font, width, text_height = piece
+            draw.text((x, y + (height - text_height) / 2), text, font=font, fill=INK)
+            x += width
+        else:
+            _, icon, side = piece
+            icon = icon.resize((side, side), Image.Resampling.LANCZOS)
+            top = int(y + (height - side) / 2)
+            image.paste(icon, (int(x), top), icon)
+            x += side
+    return int(y + height + 16)
+
+
+def _paste_label(image: Image.Image, name: str, cx: int, cy: int, radius: int, mid: float, sweep: float) -> None:
+    angle = mid % 360
+    radians = math.radians(angle)
+    inner = 72
+    outer = radius * 0.88
+    room = max(40, int(outer - inner))
+    mid_r = (inner + outer) / 2
+    chord = 2 * mid_r * math.sin(math.radians(min(sweep, 80) / 2)) * 0.72
+    shown, font = _fit_label(name, room, max(12, int(chord)))
+    probe = ImageDraw.Draw(image)
+    width, height = _text_size(probe, shown, font)
+    stamp = Image.new("RGBA", (width + 4, height + 4), (0, 0, 0, 0))
+    ImageDraw.Draw(stamp).text((2, 0), shown, font=font, fill=INK)
+    # Run the name out from the middle of the slice. Flip the left half so it stays upright.
+    rot = angle + 180 if 90 < angle < 270 else angle
+    spun = stamp.rotate(rot, expand=True, resample=Image.Resampling.BICUBIC)
+    lx = cx + math.cos(radians) * mid_r
+    ly = cy - math.sin(radians) * mid_r
+    image.paste(spun, (int(lx - spun.width / 2), int(ly - spun.height / 2)), spun)
+
+
+def render_frame(title: str, names: list[str], rotation: float, emojis: dict | None = None) -> Image.Image:
+    width, height = 900, 1040
+    image = Image.new("RGB", (width, height), PAPER)
+    header = _draw_title(image, title, emojis or {})
+    cx = width // 2
+    radius = 360
+    cy = header + radius + 28
+    if cy + radius + 24 > height:
+        cy = height - radius - 24
     sweep = 360 / len(names)
     colors = _colors(len(names))
     box = (cx - radius, cy - radius, cx + radius, cy + radius)
-    for index, name in enumerate(names):
+    draw = ImageDraw.Draw(image)
+    for index, _name in enumerate(names):
         start = rotation + index * sweep
-        draw.pieslice(box, start=start, end=start + sweep + 0.4, fill=colors[index], outline=(255, 255, 255), width=3)
-
-    label_draw = ImageDraw.Draw(image)
-    half = math.radians(sweep / 2)
-    chord = 2 * radius * 0.66 * math.sin(half) * 0.82
-    max_label = max(36, int(min(chord, radius * 0.55)))
+        draw.pieslice(box, start=start, end=start + sweep + 0.35, fill=colors[index], outline=(255, 255, 255), width=3)
     for index, name in enumerate(names):
         mid = rotation + (index + 0.5) * sweep
-        radians = math.radians(mid)
-        lx = cx + math.cos(radians) * radius * 0.64
-        ly = cy - math.sin(radians) * radius * 0.64
-        shown, font = _fit_label(label_draw, name, max_label)
-        tw, th = _text_size(label_draw, shown, font)
-        draw.text((lx - tw / 2, ly - th / 2), shown, font=font, fill=INK)
-
+        _paste_label(image, name, cx, cy, radius, mid, sweep)
     overlay = ImageDraw.Draw(image)
-    overlay.ellipse((cx - 34, cy - 34, cx + 34, cy + 34), fill=HUB, outline=INK, width=3)
-    tip_y = cy - radius - 8
-    overlay.polygon([(cx, tip_y + 36), (cx - 16, tip_y), (cx + 16, tip_y)], fill=POINTER, outline=INK)
-    return image
+    overlay.ellipse((cx - 36, cy - 36, cx + 36, cy + 36), fill=HUB, outline=INK, width=3)
+    tip_y = cy - radius - 6
+    overlay.polygon([(cx, tip_y + 34), (cx - 16, tip_y), (cx + 16, tip_y)], fill=POINTER, outline=INK)
+    bottom = min(height, cy + radius + 22)
+    return image.crop((0, 0, width, bottom))
 
 
 def render_gif(title: str, names: list[str], winner: int) -> bytes:
@@ -140,6 +251,7 @@ def render_gif(title: str, names: list[str], winner: int) -> bytes:
     # Land the middle of the winning slice under the pointer at 12 o'clock (90°).
     final = (90 - (winner + 0.5) * sweep) % 360
     spins = 4
+    emojis = _emoji_map(title)
     frames = []
     durations = []
     steps = 18
@@ -147,7 +259,7 @@ def render_gif(title: str, names: list[str], winner: int) -> bytes:
         t = step / steps
         eased = 1 - (1 - t) ** 3
         angle = final + 360 * spins * (1 - eased)
-        frames.append(render_frame(title, names, angle))
+        frames.append(render_frame(title, names, angle, emojis))
         durations.append(70 if step < steps else 2500)
     palette = frames[0].quantize(colors=128)
     packed = [frame.quantize(palette=palette, dither=Image.Dither.NONE) for frame in frames]
@@ -230,9 +342,9 @@ class Wheel(commands.GroupCog, group_name="wheel", group_description="Pastel pri
         async with storage.lock:
             data = storage.load_obj("wheel.json")
             bucket = _bucket(data, interaction.guild_id)
-            bucket["title"] = clean[:80]
+            bucket["title"] = clean[:200]
             storage.save("wheel.json", data)
-        await interaction.response.send_message(f"Title set to {clean[:80]}.", ephemeral=True)
+        await interaction.response.send_message(f"Title set to {clean[:200]}.", ephemeral=True)
 
     @app_commands.command(name="list", description="Show the title and every name")
     @app_commands.guild_only()
@@ -244,7 +356,7 @@ class Wheel(commands.GroupCog, group_name="wheel", group_description="Pastel pri
         if not names:
             await interaction.response.send_message(f"{bucket['title']}\nNobody on it yet. Use /wheel add.", ephemeral=True)
             return
-        lines = [f"**{bucket['title']}**"]
+        lines = [bucket["title"]]
         lines.extend(f"{index}. {name}" for index, name in enumerate(names, start=1))
         await interaction.response.send_message("\n".join(lines)[:1900], ephemeral=True)
 
@@ -278,7 +390,7 @@ class Wheel(commands.GroupCog, group_name="wheel", group_description="Pastel pri
             await interaction.followup.send("Couldn't draw the wheel.", ephemeral=True)
             return
         file = discord.File(io.BytesIO(payload), filename="wheel.gif")
-        await interaction.followup.send(f"**{bucket['title']}**\n{names[winner]}", file=file)
+        await interaction.followup.send(f"{bucket['title']}\n{names[winner]}", file=file)
 
 
 async def setup(bot: commands.Bot):
