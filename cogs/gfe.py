@@ -55,7 +55,7 @@ class GFE(commands.Cog):
                 {"role": "system", "content": system},
                 {"role": "user", "content": user_msg}
             ],
-            "temperature": 0.9,
+            "temperature": 0.8,
             "max_tokens": 300
         }
         headers = {
@@ -76,28 +76,14 @@ class GFE(commands.Cog):
         if not self.api_key:
             return await ctx.send("GROQ_API_KEY environment variable is missing.")
 
-        # Recent context
-        recent = []
-        async for msg in ctx.channel.history(limit=8):
-            if msg.id == ctx.message.id:
-                continue
-            if msg.content:
-                recent.append(f"{msg.author.display_name}: {msg.content}")
-        recent = recent[::-1]
-        recent_text = "\n".join(recent[-5:]) if recent else "(none)"
+        examples = "\n".join(f"- {ex}" for ex in self.style_examples[-20:])
 
-        # Fewer examples so the model doesn't choke
-        examples = "\n".join(f"- {ex}" for ex in self.style_examples[-15:])
+        system = f"""You are me. Reply exactly like I do.
 
-        system = f"""Reply exactly like me. Copy my texting style from the examples.
-
-Examples of my messages:
+Examples of how I text:
 {examples}
 
-Recent chat:
-{recent_text}
-
-Reply to the user's message in my style. Keep it short and natural. Always reply with actual text."""
+Match the tone, length, punctuation, slang, and style of the examples."""
 
         try:
             async with aiohttp.ClientSession() as session:
@@ -105,7 +91,6 @@ Reply to the user's message in my style. Keep it short and natural. Always reply
                 if err:
                     return await ctx.send(err)
 
-                # Retry once if empty
                 if not reply:
                     reply, err = await self._get_reply(session, system, message)
                     if err:
