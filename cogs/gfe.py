@@ -11,11 +11,12 @@ class GFE(commands.Cog):
         self.style_examples = []
         self.api_key = os.getenv("GROQ_API_KEY")
         self.api_url = "https://api.groq.com/openai/v1/chat/completions"
-        self.model = "llama-3.1-8b-instant"
+        self.model = "openai/gpt-oss-20b"
 
     @commands.command(name="gfe_setup")
     @commands.is_owner()
     async def gfe_setup(self, ctx, user_id: int = None):
+        """Set the user whose style to copy (defaults to you)."""
         self.user_id = user_id or ctx.author.id
         await ctx.send(f"Will learn style from <@{self.user_id}>")
 
@@ -38,24 +39,23 @@ class GFE(commands.Cog):
             if not channel.permissions_for(ctx.guild.me).read_message_history:
                 continue
             try:
-                count = 0
                 async for msg in channel.history(limit=per_channel):
                     if msg.author.id == self.user_id and msg.content and not msg.content.startswith(("!", "/")):
                         messages.append(msg.content)
-                        count += 1
                 channels_scanned += 1
                 if channels_scanned % 5 == 0:
                     await status.edit(content=f"Scanned {channels_scanned} channels... found {len(messages)} messages so far")
-                await asyncio.sleep(0.5)  # gentle rate limit
+                await asyncio.sleep(0.4)
             except Exception:
                 continue
 
-        # Keep the most recent 100 examples
+        # Keep the most recent examples so the prompt stays reasonable
         self.style_examples = messages[-100:]
         await status.edit(content=f"Done. Scanned {channels_scanned} channels. Loaded {len(self.style_examples)} style examples.")
 
     @commands.command(name="gfe")
     async def gfe(self, ctx, *, message: str):
+        """Reply in your style."""
         if not self.style_examples:
             return await ctx.send("No style examples loaded. Run `!gfe_scan` first.")
         if not self.api_key:
