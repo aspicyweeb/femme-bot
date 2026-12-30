@@ -49,25 +49,46 @@ class GFE(commands.Cog):
             except Exception:
                 continue
 
-        # Keep the most recent examples so the prompt stays reasonable
         self.style_examples = messages[-100:]
         await status.edit(content=f"Done. Scanned {channels_scanned} channels. Loaded {len(self.style_examples)} style examples.")
 
     @commands.command(name="gfe")
     async def gfe(self, ctx, *, message: str):
-        """Reply in your style."""
+        """Reply in your style, with recent channel context."""
         if not self.style_examples:
             return await ctx.send("No style examples loaded. Run `!gfe_scan` first.")
         if not self.api_key:
             return await ctx.send("GROQ_API_KEY environment variable is missing.")
 
-        examples = "\n".join(f"- {ex}" for ex in self.style_examples[-25:])
-        system = f"""You are me. Reply exactly like I do.
+        # Grab last 6 messages in the channel for context (excluding the command)
+        recent = []
+        async for msg in ctx.channel.history(limit=8):
+            if msg.id == ctx.message.id:
+                continue
+            if msg.content:
+                name = msg.author.display_name
+                recent.append(f"{name}: {msg.content}")
+        recent = recent[::-1]  # oldest first
+        recent_text = "\n".join(recent[-6:]) if recent else "(no recent messages)"
 
-Examples of how I text:
+        examples = "\n".join(f"- {ex}" for ex in self.style_examples[-30:])
+
+        system = f"""You are me. Reply exactly like I do — same energy, length, punctuation, slang, abbreviations, and vibe.
+
+Strict rules:
+- Match my style from the examples as closely as possible.
+- Keep replies short if my examples are short.
+- Do not sound formal, helpful, or like an AI.
+- Do not add extra explanation or personality that isn't in the examples.
+- Always say something. Never return empty.
+
+Examples of how I actually text:
 {examples}
 
-Match the tone, length, punctuation, slang, and style of the examples. Do not add anything I wouldn’t say."""
+Recent conversation:
+{recent_text}
+
+Now reply to the latest message in my style only."""
 
         try:
             async with aiohttp.ClientSession() as session:
@@ -77,8 +98,8 @@ Match the tone, length, punctuation, slang, and style of the examples. Do not ad
                         {"role": "system", "content": system},
                         {"role": "user", "content": message}
                     ],
-                    "temperature": 0.8,
-                    "max_tokens": 250
+                    "temperature": 0.85,
+                    "max_tokens": 200
                 }
                 headers = {
                     "Authorization": f"Bearer {self.api_key}",
@@ -88,7 +109,11 @@ Match the tone, length, punctuation, slang, and style of the examples. Do not ad
                     data = await resp.json()
                     if resp.status != 200:
                         return await ctx.send(f"API error {resp.status}: {data}")
-                    reply = data["choices"][0]["message"]["content"]
+                    
+                    reply = data["choices"][0]["message"]["content"].strip()
+                    if not reply:
+                        reply = "..."
+                    
                     await ctx.reply(reply)
         except Exception as e:
             await ctx.send(f"Error: {type(e).__name__}: {e}")
