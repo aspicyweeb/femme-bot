@@ -143,7 +143,7 @@ class Roles(commands.Cog):
             for row in rows:
                 map_emoji(mapping, row["emoji"], row["role_id"])
         try:
-            msg = await channel.send(embed=build_embed(title, rows, 0xC9A0FF))
+            msg = await channel.send(embed=build_embed(title, rows, 0xFFFFFF))
         except discord.Forbidden:
             await interaction.followup.send("Missing access to that channel.", ephemeral=True)
             return
